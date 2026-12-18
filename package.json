@@ -13,6 +13,7 @@
     "lint": "pnpm --filter web lint",
     "typecheck": "pnpm --filter web typecheck",
     "test": "pnpm --filter web test",
+    "test:chrome": "pnpm --filter web test:chrome",
     "demo:pipeline": "pnpm --filter web demo:pipeline",
     "analyze:image": "pnpm --filter web analyze:image",
     "eval:images": "pnpm --filter web eval:images",

@@ -10,6 +10,8 @@ import { Disclosure, PrimaryLink, SecondaryLink } from "../simple/parts";
 import { AutomaticSearchPanel, SavedSearches, type AutomaticAvailability } from "./automatic-search-view";
 import type { AssistView } from "@/lib/sourcing/browser-assist/session";
 import { BrowserAssistant } from "./browser-assistant";
+import { AutoSourcing } from "./auto-sourcing";
+import type { AutonomousRun } from "@/lib/sourcing/autonomous/run";
 import { CataloguePanel, CatalogueSearches, type CatalogueSearchCard } from "./catalogue-search-view";
 import { CompleteButton, CopyButton, DiscardButton, EntryActions, EntryForm, PhotoUpload, StartIntakeButton, StartRevisionButton, type EntryFormValues } from "./intake-controls";
 
@@ -38,6 +40,8 @@ export interface FindViewProps {
   collection: { products: CollectionProduct[]; withPhoto: number; revisable: boolean } | null;
   /** For an open revision: what saving it would change. */
   revisionChanges: RevisionChanges | null;
+  /** Automatic sourcing (the customer workflow); when present, the manual tools below are developer tools. */
+  autonomous?: { latest: AutonomousRun | null };
   /** The latest run with a result; `current` when it was made from the current saved list. */
   latestRun: { runId: string; current: boolean; shortlisted: number; compared: number } | null;
 }
@@ -139,6 +143,16 @@ function ChangeSummary({ changes }: { changes: RevisionChanges }) {
   return <p className="text-ink-soft">{parts.length ? `Changes to save: ${parts.join(" · ")}.` : "No changes yet."}</p>;
 }
 
+/** With automatic sourcing on, the hand-collection tools are kept for developers, out of the customer's way. */
+function ManualTools({ enabled, children }: { enabled: boolean; children: React.ReactNode }) {
+  if (!enabled) return <>{children}</>;
+  return (
+    <Disclosure title="Developer tools" hint="Manual product entry, the supervised Alibaba.com window and saved searches">
+      <div className="space-y-10">{children}</div>
+    </Disclosure>
+  );
+}
+
 export function FindView(props: FindViewProps) {
   const { caseId, photoUrl, furnitureType, queries, automatic, intake, collection, revisionChanges, latestRun } = props;
   const catalogue = props.catalogue ?? [];
@@ -149,8 +163,11 @@ export function FindView(props: FindViewProps) {
   const n = collection?.products.length ?? 0;
   const k = collection?.withPhoto ?? 0;
 
-  const heading = draft ? (revising ? "Add missing product photos" : "Add product leads") : collection ? "Products saved" : "Ready to find similar products";
-  const lede = draft
+  const auto = Boolean(props.autonomous);
+  const heading = auto ? "Finding similar furniture for you" : draft ? (revising ? "Add missing product photos" : "Add product leads") : collection ? "Products saved" : "Ready to find similar products";
+  const lede = auto
+    ? "Products are found, compared with your photo and ranked automatically. There's nothing for you to do."
+    : draft
     ? revising
       ? "Your saved products are kept as they are. Attach a photo you saved from each listing; you can also correct details or add another product. Nothing changes until you save this version."
       : "Record products you find on Alibaba.com. Nothing is searched automatically."
@@ -171,6 +188,10 @@ export function FindView(props: FindViewProps) {
         </div>
         <EvidenceImage src={photoUrl} alt="Your furniture photo" label="Your photo" priority />
       </header>
+
+      {props.autonomous ? <AutoSourcing caseId={caseId} initial={props.autonomous.latest} /> : null}
+
+      <ManualTools enabled={Boolean(props.autonomous)}>
 
       {!draft && !collection ? (
         <section className="grid gap-5 md:grid-cols-2">
@@ -348,6 +369,8 @@ export function FindView(props: FindViewProps) {
           {k > 0 && k === n && collection.revisable ? <StartRevisionButton caseId={caseId} label="Correct or add products" quiet /> : null}
         </>
       ) : null}
+
+      </ManualTools>
 
       <Disclosure title="Advanced details" hint="Saved records, candidate files and commands">
         <div className="space-y-2 text-sm text-ink-soft">

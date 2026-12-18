@@ -1,6 +1,7 @@
 import { readdir, readFile, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { whenJobsIdle } from "../autonomous/jobs";
 import { GET as evidenceGET } from "../../../app/api/sourcing/evidence/[...parts]/route";
 import { GET as runStatusGET } from "../../../app/api/sourcing/runs/[caseId]/[runId]/route";
 import { POST as runsPOST } from "../../../app/api/sourcing/runs/route";
@@ -22,6 +23,7 @@ beforeEach(async () => {
   vi.stubGlobal("fetch", fetchSpy);
 });
 afterEach(async () => {
+  await whenJobsIdle(); // the automatic sourcing job an upload starts in the background
   expect(fetchSpy).not.toHaveBeenCalled(); // no OpenAI, Apify, marketplace or image request
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();

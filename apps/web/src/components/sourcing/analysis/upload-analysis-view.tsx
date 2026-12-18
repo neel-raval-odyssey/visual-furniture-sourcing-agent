@@ -7,17 +7,25 @@ import { formatDate } from "@/lib/sourcing/ui/labels";
 import { resultsHref, type FeaturedExample } from "@/lib/sourcing/ui/simple";
 import { uploadImageUrl, type UploadRecord } from "@/lib/sourcing/ui/uploads";
 import { EvidenceImage } from "../evidence-image";
+import type { AutonomousRun } from "@/lib/sourcing/autonomous/run";
+import { AutoSourcing } from "../intake/auto-sourcing";
 import { DataRow, Icon, Notice } from "../primitives";
 import { Disclosure, PrimaryLink, SecondaryLink } from "../simple/parts";
 import { AnalysisRefresher } from "./analysis-refresher";
 import { AnalyzePanel, AnalyzingNotice, FinishSavingButton } from "./analyze-panel";
 
+/** The automatic sourcing job a new upload started, when there is one. */
+export type UploadAutonomous = { caseId: string; job: { state: "queued" | "running" | "finished"; createdAt: string }; latest: AutonomousRun | null } | null;
+
 /**
  * The upload page: the photo, then exactly one of the recorded analysis
- * states. Everything shown comes from the upload record, the attempt journal
- * and the saved fingerprint; nothing is inferred or invented here.
+ * states, and the progress of the automatic sourcing the upload started
+ * (which opens the recommendations by itself when they are ready). Everything
+ * shown comes from the upload record, the attempt journal, the saved
+ * fingerprint and the job's journal; nothing is inferred or invented here.
+ * The manual, confirmed analysis is a developer tool, kept out of the way.
  */
-export function UploadAnalysisView({ upload, status, fingerprint, example }: { upload: UploadRecord; status: AnalysisStatus; fingerprint: FurnitureFingerprint | null; example: FeaturedExample | null }) {
+export function UploadAnalysisView({ upload, status, fingerprint, example, autonomous = null }: { upload: UploadRecord; status: AnalysisStatus; fingerprint: FurnitureFingerprint | null; example: FeaturedExample | null; autonomous?: UploadAutonomous }) {
   const analyzed = status.state === "analyzed" && fingerprint;
   return (
     <div className="space-y-10">
@@ -30,7 +38,7 @@ export function UploadAnalysisView({ upload, status, fingerprint, example }: { u
           {upload.originalName ? <figcaption className="text-sm text-muted">{upload.originalName}</figcaption> : null}
         </figure>
         <div className="space-y-6">
-          <StatePanel upload={upload} status={status} fingerprint={fingerprint} example={example} />
+          <StatePanel upload={upload} status={status} fingerprint={fingerprint} example={example} autonomous={autonomous} />
         </div>
       </div>
       {analyzed ? <AnalyzedDetails fingerprint={fingerprint} /> : null}
@@ -52,16 +60,28 @@ function Heading({ eyebrow, title, tone = "ok" }: { eyebrow?: string; title: str
   );
 }
 
-function StatePanel({ upload, status, fingerprint, example }: { upload: UploadRecord; status: AnalysisStatus; fingerprint: FurnitureFingerprint | null; example: FeaturedExample | null }) {
+function Following({ autonomous }: { autonomous: NonNullable<UploadAutonomous> }) {
+  return <AutoSourcing caseId={autonomous.caseId} initial={autonomous.latest} mode="follow" job={autonomous.job} />;
+}
+
+function StatePanel({ upload, status, fingerprint, example, autonomous }: { upload: UploadRecord; status: AnalysisStatus; fingerprint: FurnitureFingerprint | null; example: FeaturedExample | null; autonomous: UploadAutonomous }) {
   const exampleLink = example ? <SecondaryLink href={resultsHref(example.caseId, example.runId)}>Explore example results</SecondaryLink> : null;
   switch (status.state) {
     case "ready":
       return (
         <>
           <Heading eyebrow="Saved privately on this computer" title="Photo saved successfully" />
-          <p className="text-lg text-ink-soft">AI can identify the furniture&apos;s shape, materials, colours and distinctive design details.</p>
-          <AnalyzePanel uploadId={upload.id} attemptKey={status.attemptKey} model={status.request.model} />
-          <p className="text-sm text-muted">Nothing is sent until you confirm. Finding similar products comes after analysis and isn&apos;t available for new photos yet.</p>
+          {autonomous ? (
+            <Following autonomous={autonomous} />
+          ) : (
+            <p className="text-lg text-ink-soft">This photo was saved before automatic sourcing started with each upload. Upload it again from the start page to source it automatically.</p>
+          )}
+          <Disclosure title="Developer tools" hint="Manual analysis with a cost confirmation">
+            <div className="space-y-3">
+              <p className="text-sm text-ink-soft">AI can identify the furniture&apos;s shape, materials, colours and distinctive design details. Nothing is sent until you confirm.</p>
+              <AnalyzePanel uploadId={upload.id} attemptKey={status.attemptKey} model={status.request.model} />
+            </div>
+          </Disclosure>
         </>
       );
     case "unavailable":
@@ -82,7 +102,7 @@ function StatePanel({ upload, status, fingerprint, example }: { upload: UploadRe
     case "analyzing":
       return (
         <>
-          <Heading eyebrow="Analysis confirmed" title="Analyzing your photo" tone="muted" />
+          <Heading eyebrow="Saved privately on this computer" title="Analyzing your photo" tone="muted" />
           <AnalyzingNotice />
           <AnalysisRefresher uploadId={upload.id} />
         </>
@@ -95,7 +115,7 @@ function StatePanel({ upload, status, fingerprint, example }: { upload: UploadRe
           </Notice>
         );
       }
-      return <AnalyzedSummary fingerprint={fingerprint} caseId={status.attempt.caseId} />;
+      return <AnalyzedSummary fingerprint={fingerprint} caseId={status.attempt.caseId} autonomous={autonomous} />;
     case "registration_pending":
       return (
         <>
@@ -163,12 +183,11 @@ function FeatureList({ features }: { features: PlainFeature[] }) {
   );
 }
 
-function AnalyzedSummary({ fingerprint, caseId }: { fingerprint: FurnitureFingerprint; caseId: string }) {
+function AnalyzedSummary({ fingerprint, caseId, autonomous }: { fingerprint: FurnitureFingerprint; caseId: string; autonomous: UploadAutonomous }) {
   const s = summarizeFingerprint(fingerprint);
   return (
     <>
       <Heading eyebrow="Analysis complete · saved privately" title="Your furniture has been analyzed" />
-      <p className="text-lg text-ink-soft">Finding similar products is the next step.</p>
       <div className="rounded-2xl border border-line bg-paper p-5">
         <p className="text-sm text-muted">Furniture type</p>
         <p className="mt-0.5 font-serif text-2xl text-ink">
@@ -182,19 +201,29 @@ function AnalyzedSummary({ fingerprint, caseId }: { fingerprint: FurnitureFinger
           </div>
         ) : null}
       </div>
-      <div className="rounded-2xl border border-accent/25 bg-accent-soft p-5">
-        <p className="flex items-center gap-2 font-medium text-ink">
-          <Icon name="forward" className="h-4 w-4 text-accent" /> Next: Find similar products
-        </p>
-        <p className="mt-1 text-sm text-ink-soft">
-          This photo is now a saved furniture reference. Automatic marketplace search isn&apos;t available yet, so you can add products you find on Alibaba.com yourself. No products have been searched for or matched.
-        </p>
-      </div>
-      <div className="flex flex-wrap gap-3">
-        <PrimaryLink href={`/sourcing/find/${caseId}`}>Find similar products</PrimaryLink>
-        <SecondaryLink href="#furniture-details">View furniture details</SecondaryLink>
-        <SecondaryLink href={`/sourcing/references/${caseId}`}>Advanced details</SecondaryLink>
-      </div>
+      {autonomous ? (
+        <>
+          <Following autonomous={autonomous} />
+          <div className="flex flex-wrap gap-3">
+            <SecondaryLink href="#furniture-details">View furniture details</SecondaryLink>
+            <SecondaryLink href={`/sourcing/references/${caseId}`}>Advanced details</SecondaryLink>
+          </div>
+        </>
+      ) : (
+        <>
+          <div className="rounded-2xl border border-accent/25 bg-accent-soft p-5">
+            <p className="flex items-center gap-2 font-medium text-ink">
+              <Icon name="forward" className="h-4 w-4 text-accent" /> Next: Find similar products
+            </p>
+            <p className="mt-1 text-sm text-ink-soft">This photo is a saved furniture reference. Opening Find similar products compares it with the products saved on this computer.</p>
+          </div>
+          <div className="flex flex-wrap gap-3">
+            <PrimaryLink href={`/sourcing/find/${caseId}`}>Find similar products</PrimaryLink>
+            <SecondaryLink href="#furniture-details">View furniture details</SecondaryLink>
+            <SecondaryLink href={`/sourcing/references/${caseId}`}>Advanced details</SecondaryLink>
+          </div>
+        </>
+      )}
     </>
   );
 }

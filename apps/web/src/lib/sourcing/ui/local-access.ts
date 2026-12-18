@@ -85,6 +85,9 @@ export function localPaths(root: string = repoRoot()) {
     discovery: join(local, "discovery"),
     /** Supervised Alibaba.com browser sessions: action journals and product photos awaiting confirmation. */
     browserSessions: join(local, "browser-sessions"),
+    autonomousRuns: join(local, "autonomous-runs"),
+    /** Persistent Furniture Registry: furniture identities, occurrences, documents, conversations, ingestion jobs (per owner). */
+    registry: join(local, "registry"),
     marketplaceAccess: join(local, "marketplace-access.json"),
   };
 }

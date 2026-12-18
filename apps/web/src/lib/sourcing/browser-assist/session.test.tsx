@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -15,7 +16,8 @@ import { analysedUploadReference, fakeSiglip } from "../ui/intake/test-fixtures"
 import { startOfflineRun } from "../ui/offline-run";
 import { localRequest, makeUiRepo } from "../ui/test-fixtures";
 import { NulFramer, pipeConnection, type CdpConnection } from "./cdp";
-import { ChromeDriver, profileDir, type BrowserDriver, type BrowserLauncher, type BrowserPage, type CapturedPicture } from "./chrome-driver";
+import { ChromeDriver, profileDir, type BrowserDriver, type BrowserLauncher, type BrowserPage, type CaptureOutcome } from "./chrome-driver";
+import { GATHER, NEXT_FRAMES, RESTORE, VERIFY, type CaptureDetails, type PageFacts, type PageImage } from "./picture-locator";
 import { setLauncherForTests } from "./launcher";
 import {
   AssistProblem,
@@ -41,7 +43,23 @@ const listing = (n: number, query = "") => `https://www.alibaba.com/product-deta
 const tab = (id: string, url: string, title = `[TEST] Nesting table ${id} - Buy Nesting Table Product on Alibaba.com`): BrowserPage => ({ targetId: id, url, title });
 
 /** A stand-in for the dedicated Chrome window: no process, no network. */
-function fakeBrowser(pages: BrowserPage[], picture: (targetId: string) => CapturedPicture | null = (id) => ({ bytes: new Uint8Array(makePng(320, 240, id.length * 7)), width: 320, height: 240 })) {
+const galleryDetails: CaptureDetails = { method: "gallery_element", selection: "active_slide", cssWidth: 160, cssHeight: 120, devicePixelRatio: 2, outputDensity: 2, naturalWidth: 640, naturalHeight: 480, overlaysHidden: 2, overlaysKept: 0, partlyOffScreen: false, lowSourceResolution: false };
+
+/** What the page said about a gallery picture (made-up address on Alibaba's picture host). */
+const pageImage: PageImage = {
+  url: "https://s.alicdn.com/@sc04/kf/TEST-picture.png_640x480q80.jpg",
+  src: "https://s.alicdn.com/@sc04/kf/TEST-picture.png_640x480q80.jpg",
+  srcset: [],
+  naturalWidth: 640,
+  naturalHeight: 480,
+  loaded: true,
+  slideIndex: 1,
+  slideCount: 4,
+  gallerySelector: "#productImageMain",
+  identification: "active_gallery_slide",
+};
+
+function fakeBrowser(pages: BrowserPage[], outcome: (targetId: string) => CaptureOutcome = (id) => ({ found: true, image: pageImage, screenshotProblem: null, picture: { bytes: new Uint8Array(makePng(320, 240, id.length * 7)), width: 320, height: 240, details: galleryDetails } })) {
   const calls: string[] = [];
   let launches = 0;
   let open = false;
@@ -55,7 +73,7 @@ function fakeBrowser(pages: BrowserPage[], picture: (targetId: string) => Captur
     },
     async captureMainPicture(targetId) {
       calls.push(`capture:${targetId}`);
-      return picture(targetId);
+      return outcome(targetId);
     },
     async close() {
       calls.push("close");
@@ -74,6 +92,53 @@ function fakeBrowser(pages: BrowserPage[], picture: (targetId: string) => Captur
     },
   };
   return { driver, launcher, calls, pages };
+}
+
+/** What the page scripts answer for a 1000 px gallery picture drawn at 500 CSS px on a 2× display. */
+const galleryFacts: PageFacts = {
+  viewport: { width: 1280, height: 900 },
+  devicePixelRatio: 2,
+  gallery: { selector: "#productImageMain", slideCount: 3 },
+  pictures: [
+    { index: 0, complete: true, naturalWidth: 1000, naturalHeight: 1000, drawn: { left: 10, top: 100, width: 500, height: 500 }, visible: { left: 10, top: 100, width: 500, height: 500 }, sourceDensity: 2, shown: true, hitFraction: 1, slideIndex: 1, slideHidden: false, current: true },
+    // The next slide, beside it in the viewport but clipped by the gallery: what was wrongly captured on the live page.
+    { index: 1, complete: true, naturalWidth: 1000, naturalHeight: 1000, drawn: { left: 510, top: 100, width: 500, height: 500 }, visible: { left: 510, top: 100, width: 0, height: 500 }, sourceDensity: 2, shown: true, hitFraction: 0, slideIndex: 2, slideHidden: false, current: true },
+  ],
+};
+const described = { currentSrc: "//s.alicdn.com/@sc04/kf/TEST-a.png_960x960q80.jpg", src: "https://s.alicdn.com/@sc04/kf/TEST-a.png_480x480q80.jpg", srcset: "", naturalWidth: 1000, naturalHeight: 1000, complete: true, baseURI: "https://www.alibaba.com/product-detail/x_900000000001.html" };
+function pageScript(expression: string, verify: () => number = () => 1, kept = 0): unknown {
+  if (expression === GATHER) return galleryFacts;
+  if (expression.startsWith("((index) =>")) return described;
+  if (expression.startsWith("((index, clip)")) return { ok: true, hidden: 2, kept, page: { x: 10, y: 400 } };
+  if (expression === NEXT_FRAMES) return true;
+  if (expression === VERIFY) return verify();
+  if (expression === RESTORE) return true;
+  throw new Error(`unexpected page script: ${expression.slice(0, 40)}`);
+}
+function scriptedCdp(log: string[], verify: () => number, opts: { failScreenshot?: boolean; gatherFails?: boolean; kept?: number } = {}): CdpConnection {
+  return {
+    closed: false,
+    close: () => undefined,
+    async send<T>(method: string, params: Record<string, unknown> = {}) {
+      if (method === "Target.attachToTarget") return { sessionId: "S1" } as T;
+      if (method === "Target.detachFromTarget") log.push("detach");
+      if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "F1" } } } as T;
+      if (method === "Page.createIsolatedWorld") return { executionContextId: 7 } as T;
+      if (method === "Page.captureScreenshot") {
+        log.push("screenshot");
+        if (opts.failScreenshot) throw new Error("screenshot failed");
+        return { data: makePng(1000, 1000, 3).toString("base64") } as T;
+      }
+      if (method === "Runtime.evaluate") {
+        const e = String(params.expression);
+        if (e === GATHER && opts.gatherFails) return { result: {}, exceptionDetails: { text: "x" } } as T;
+        if (e.startsWith("((index, clip)")) log.push("prepare");
+        else if (e === RESTORE) log.push("restore");
+        return { result: { value: pageScript(e, verify, opts.kept) } } as T;
+      }
+      return {} as T;
+    },
+  };
 }
 
 const fetchSpy = vi.fn();
@@ -174,16 +239,16 @@ describe("browser connection", () => {
       "Target.attachToTarget": { sessionId: "S1" },
       "Page.getFrameTree": { frameTree: { frame: { id: "F1" } } },
       "Page.createIsolatedWorld": { executionContextId: 7 },
-      "Runtime.evaluate": { result: { value: { x: 10, y: 400, width: 500, height: 500 } } },
-      "Page.captureScreenshot": { data: makePng(500, 500, 3).toString("base64") },
+      "Page.captureScreenshot": { data: makePng(1000, 1000, 3).toString("base64") },
     };
     let closed = false;
     const cdp: CdpConnection = {
       get closed() {
         return closed;
       },
-      async send<T>(method: string) {
+      async send<T>(method: string, params: Record<string, unknown> = {}) {
         sent.push(method);
+        if (method === "Runtime.evaluate") return { result: { value: pageScript(String(params.expression)) } } as T;
         return (replies[method] ?? {}) as T;
       },
       close: () => {
@@ -194,12 +259,64 @@ describe("browser connection", () => {
     const driver = new ChromeDriver(cdp, () => (killed = true));
     expect(await driver.listPages()).toEqual([{ targetId: "T1", url: listing(1), title: "t" }]);
     const pic = await driver.captureMainPicture("T1");
-    expect(pic).toMatchObject({ width: 500, height: 500 });
+    expect(pic).toMatchObject({
+      found: true,
+      screenshotProblem: null,
+      image: { url: "https://s.alicdn.com/@sc04/kf/TEST-a.png_960x960q80.jpg", naturalWidth: 1000, slideIndex: 1, slideCount: 3, gallerySelector: "#productImageMain" },
+      picture: { width: 1000, height: 1000, details: { method: "gallery_element", selection: "active_slide", cssWidth: 500, outputDensity: 2, naturalWidth: 1000, overlaysHidden: 2, overlaysKept: 0 } },
+    });
     await driver.close();
     expect(killed).toBe(true);
     const allowed = new Set(["Target.getTargets", "Target.activateTarget", "Target.attachToTarget", "Page.getFrameTree", "Page.createIsolatedWorld", "Runtime.evaluate", "Page.captureScreenshot", "Target.detachFromTarget", "Browser.close"]);
     expect(sent.filter((m) => !allowed.has(m))).toEqual([]);
     expect(sent.some((m) => /^(Input|Network|Storage|Fetch|DOM\.setFileInputFiles|Page\.navigate)/.test(m))).toBe(false);
+  });
+
+  it("repeats a capture when the page changes, gives up on a page that keeps changing, and always restores it", async () => {
+    let verifyAnswers = [-1, 1, 1]; // the picture moved once during the first attempt
+    const log: string[] = [];
+    const cdp = scriptedCdp(log, () => verifyAnswers.shift() ?? -1);
+    const driver = new ChromeDriver(cdp, () => undefined);
+    expect(await driver.captureMainPicture("T1")).toMatchObject({ found: true, picture: { width: 1000 } });
+    expect(log.filter((l) => l === "prepare").length).toBe(2);
+    expect(log.filter((l) => l === "restore").length).toBe(2); // after each attempt
+    expect(log.filter((l) => l === "screenshot").length).toBe(1);
+
+    verifyAnswers = [];
+    log.length = 0;
+    expect(await driver.captureMainPicture("T1")).toMatchObject({ found: true, picture: null, screenshotProblem: "page_changing", image: { naturalWidth: 1000 } });
+    expect(log.filter((l) => l === "restore").length).toBe(2);
+    expect(log).not.toContain("screenshot");
+  });
+
+  it("offers no screenshot when anything but the picture shows in its area, before or after capturing", async () => {
+    const log: string[] = [];
+    // The price panel (or anything large) over part of the area: no screenshot, but the picture's details are kept.
+    expect(await new ChromeDriver(scriptedCdp(log, () => 0.6), () => undefined).captureMainPicture("T1")).toMatchObject({ found: true, picture: null, screenshotProblem: "covered" });
+    expect(log).not.toContain("screenshot");
+    // Covered only after the screenshot was taken: it is thrown away.
+    let answers = [1, 0.5];
+    expect(await new ChromeDriver(scriptedCdp(log, () => answers.shift() ?? 0), () => undefined).captureMainPicture("T1")).toMatchObject({ picture: null, screenshotProblem: "covered" });
+    // Something outside the gallery over the picture is never hidden by the app: no screenshot.
+    answers = [1, 1];
+    expect(await new ChromeDriver(scriptedCdp(log, () => answers.shift() ?? 0, { kept: 1 }), () => undefined).captureMainPicture("T1")).toMatchObject({ picture: null, screenshotProblem: "covered" });
+  });
+
+  it("restores the page when the screenshot fails", async () => {
+    const log: string[] = [];
+    const cdp = scriptedCdp(log, () => 1, { failScreenshot: true });
+    const driver = new ChromeDriver(cdp, () => undefined);
+    await expect(driver.captureMainPicture("T1")).rejects.toThrow();
+    expect(log.slice(-2)).toEqual(["restore", "detach"]);
+  });
+
+  it("fails closed when the page cannot be analysed: no largest-picture fallback", async () => {
+    const log: string[] = [];
+    const cdp = scriptedCdp(log, () => 1, { gatherFails: true });
+    const driver = new ChromeDriver(cdp, () => undefined);
+    await expect(driver.captureMainPicture("T1")).rejects.toThrow(/could not run/);
+    expect(log).not.toContain("screenshot");
+    expect(log).toContain("detach");
   });
 
   it("keeps the browser profile (and any sign-in) outside the project", () => {
@@ -238,7 +355,7 @@ describe("supervised Alibaba.com session", () => {
     expect(b.calls.filter((c) => c.startsWith("capture"))).toEqual([]); // listing tabs captures nothing
 
     const capture = await captureProduct(ctx.paths, caseId, session.sessionId, "T1");
-    expect(capture).toMatchObject({ captureId: "c01", status: "pending", listingUrl: listing(1), marketplaceProductId: "900000000001", pageTitle: "[TEST] Nesting table T1", image: { width: 320, height: 240 } });
+    expect(capture).toMatchObject({ captureId: "c01", status: "pending", listingUrl: listing(1), marketplaceProductId: "900000000001", pageTitle: "[TEST] Nesting table T1", image: { width: 320, height: 240, capture: galleryDetails }, pageImage });
     const captureFile = join(ctx.paths.browserSessions, caseId, session.sessionId, capture.image!.file);
     expect(existsSync(captureFile)).toBe(true);
     // One product at a time; nothing is in the product list yet.
@@ -251,15 +368,15 @@ describe("supervised Alibaba.com session", () => {
     expect(picture.status).toBe(200);
     expect(picture.headers.get("content-type")).toBe("image/png");
 
-    const added = await confirmCapture(ctx.paths, caseId, session.sessionId, "c01", fields(1), true);
-    expect(added).toEqual({ entryId: "p01", photoKept: true });
+    const added = await confirmCapture(ctx.paths, caseId, session.sessionId, "c01", fields(1), { kind: "screenshot" });
+    expect(added).toEqual({ entryId: "p01", photoKept: true, photoSource: "screenshot" });
     const draft = (await readSession(ctx.paths, caseId, session.intakeId))!;
     expect(draft.entries).toHaveLength(1);
     const entry = draft.entries[0];
     expect(entry).toMatchObject({ listingUrl: listing(1), marketplaceProductId: "900000000001", title: "[TEST] Nesting table 1", supplierName: "[TEST] Supplier One", foundWith: "alibaba_image_search", price: { min: 120, max: 150, currency: "USD", unit: "set" }, minimumOrder: { quantity: 2, unit: "sets" } });
     expect(entry.image?.sha256).toBe(capture.image!.sha256);
     expect(entry.notes).toContain(`supervised browser assistant (session ${session.sessionId}, c01)`);
-    expect(entry.notes).toContain("screenshot of the picture shown on that page, not a download");
+    expect(entry.notes).toContain("screenshot of the picture shown on that page (the product gallery's shown picture, 320×240 px from a 640×480 source; 2 page controls hidden only while capturing), not a download");
     expect(existsSync(captureFile)).toBe(false); // the list keeps its own copy
 
     // The same product cannot be added twice, from any tab.
@@ -271,10 +388,10 @@ describe("supervised Alibaba.com session", () => {
     expect(await code(captureProduct(ctx.paths, caseId, session.sessionId, "T9"))).toBe("not_found");
 
     // A product whose picture is not on screen can be added without a photo, or discarded.
-    const noPicture = fakeBrowser([], () => null);
+    const noPicture = fakeBrowser([], () => ({ found: false, reason: "gallery_not_found" }));
     b.driver.captureMainPicture = noPicture.driver.captureMainPicture;
     const second = await captureProduct(ctx.paths, caseId, session.sessionId, "T3");
-    expect(second).toMatchObject({ image: null, imageProblem: expect.stringContaining("No product picture was visible") });
+    expect(second).toMatchObject({ image: null, pageImage: null, imageProblem: expect.stringContaining("product gallery was not recognised") });
     await discardCapture(ctx.paths, caseId, session.sessionId, second.captureId);
     expect((await readSession(ctx.paths, caseId, session.intakeId))!.entries).toHaveLength(1);
 
@@ -311,7 +428,7 @@ describe("supervised Alibaba.com session", () => {
     expect(draft.basedOn).toBeTruthy();
     const before = draft.entries.length;
     await captureProduct(ctx.paths, ctx.caseId, session.sessionId, "T1");
-    await confirmCapture(ctx.paths, ctx.caseId, session.sessionId, "c01", fields(7), true);
+    await confirmCapture(ctx.paths, ctx.caseId, session.sessionId, "c01", fields(7), { kind: "screenshot" });
     expect((await readSession(ctx.paths, ctx.caseId, session.intakeId))!.entries).toHaveLength(before + 1);
     expect(await readFile(join(ctx.paths.candidates, `${ctx.caseId}.json`), "utf8")).toBe(existingManifest);
     await closeBrowserSession(ctx.paths, ctx.caseId, session.sessionId);
@@ -321,9 +438,9 @@ describe("supervised Alibaba.com session", () => {
     const b = fakeBrowser([tab("T1", listing(1))]);
     const { session } = await startBrowserSession(ctx.paths, caseId, { launcher: b.launcher });
     await captureProduct(ctx.paths, caseId, session.sessionId, "T1");
-    await expect(confirmCapture(ctx.paths, caseId, session.sessionId, "c01", { ...fields(1), title: "  " }, true)).rejects.toMatchObject({ code: "invalid_field", field: "title" });
+    await expect(confirmCapture(ctx.paths, caseId, session.sessionId, "c01", { ...fields(1), title: "  " }, { kind: "screenshot" })).rejects.toMatchObject({ code: "invalid_field", field: "title" });
     expect((await readBrowserSession(ctx.paths, caseId, session.sessionId))!.captures[0].status).toBe("pending");
-    expect((await confirmCapture(ctx.paths, caseId, session.sessionId, "c01", fields(1), false)).photoKept).toBe(false);
+    expect((await confirmCapture(ctx.paths, caseId, session.sessionId, "c01", fields(1), { kind: "none" })).photoKept).toBe(false);
     expect((await readSession(ctx.paths, caseId, session.intakeId))!.entries[0].image).toBeNull();
   });
 
@@ -332,17 +449,17 @@ describe("supervised Alibaba.com session", () => {
     const { session } = await startBrowserSession(ctx.paths, caseId, { launcher: b.launcher });
     const c = await captureProduct(ctx.paths, caseId, session.sessionId, "T1");
     await writeFile(join(ctx.paths.browserSessions, caseId, session.sessionId, c.image!.file), makePng(320, 240, 99));
-    expect(await code(confirmCapture(ctx.paths, caseId, session.sessionId, "c01", fields(1), true))).toBe("not_found");
+    expect(await code(confirmCapture(ctx.paths, caseId, session.sessionId, "c01", fields(1), { kind: "screenshot" }))).toBe("not_found");
     expect((await readSession(ctx.paths, caseId, session.intakeId))!.entries).toEqual([]);
   });
 
   it("stops at the product limit", async () => {
     const pages = Array.from({ length: LIMITS.maxCaptures + 1 }, (_, i) => tab(`T${i + 1}`, `https://www.alibaba.com/product-detail/TEST-Item_8${String(i + 1).padStart(11, "0")}.html`));
-    const b = fakeBrowser(pages, () => null);
+    const b = fakeBrowser(pages, () => ({ found: false, reason: "no_active_image" }));
     const { session } = await startBrowserSession(ctx.paths, caseId, { launcher: b.launcher });
     for (let i = 1; i <= LIMITS.maxCaptures; i++) {
       const c = await captureProduct(ctx.paths, caseId, session.sessionId, `T${i}`);
-      await confirmCapture(ctx.paths, caseId, session.sessionId, c.captureId, fields(i), false);
+      await confirmCapture(ctx.paths, caseId, session.sessionId, c.captureId, fields(i), { kind: "none" });
     }
     expect(await code(captureProduct(ctx.paths, caseId, session.sessionId, `T${LIMITS.maxCaptures + 1}`))).toBe("limit");
   });
@@ -413,6 +530,75 @@ describe("browser route and panel", () => {
     expect((await post({ action: "capture", sessionId, targetId: "T1" })).status).toBe(409);
     expect((await post({ action: "close", sessionId })).status).toBe(200);
     expect((await post({ action: "tabs", sessionId })).status).toBe(409);
+  });
+
+  it("adds a picture file the person saved themselves, with its provenance, when no screenshot is offered", async () => {
+    vi.stubEnv("VFSA_LOCAL_SOURCING_UI", "1");
+    vi.stubEnv("VFSA_REPO_ROOT", ctx.root);
+    const b = fakeBrowser([tab("T1", listing(1))], () => ({ found: true, image: pageImage, picture: null, screenshotProblem: "covered" }));
+    setLauncherForTests(b.launcher);
+    const { sessionId, intakeId } = (await (await post({ action: "start" })).json()) as { sessionId: string; intakeId: string };
+    const captured = (await (await post({ action: "capture", sessionId, targetId: "T1" })).json()) as { capture: { image: null; imageProblem: string; pageImage: PageImage } };
+    expect(captured.capture).toMatchObject({ image: null, pageImage: { url: pageImage.url, naturalWidth: 640 }, imageProblem: expect.stringContaining("no screenshot is offered") });
+    const send = (file: Blob | null, extra: Record<string, string> = {}) => {
+      const form = new FormData();
+      form.set("action", "confirm");
+      form.set("sessionId", sessionId);
+      form.set("captureId", "c01");
+      form.set("fields", JSON.stringify(fields(1)));
+      if (file) form.set("file", file, "saved-picture.png");
+      for (const [k, v] of Object.entries(extra)) form.set(k, v);
+      return browserPOST(localRequest(`/api/sourcing/browser/${caseId}`, { method: "POST", body: form }), { params: Promise.resolve({ caseId }) });
+    };
+    // No screenshot to keep, no file, or a file that is not a picture: refused, and the product stays waiting.
+    expect((await post({ action: "confirm", sessionId, captureId: "c01", photo: "screenshot", fields: fields(1) })).status).toBe(400);
+    expect((await send(null)).status).toBe(400);
+    expect((await send(new Blob([new TextEncoder().encode("not a picture")], { type: "image/png" }))).ok).toBe(false);
+    expect((await readSession(ctx.paths, caseId, intakeId))!.entries).toEqual([]);
+
+    const saved = makePng(640, 480, 90);
+    const res = await send(new Blob([new Uint8Array(saved)], { type: "image/png" }));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ entryId: "p01", photoSource: "imported" });
+    const entry = (await readSession(ctx.paths, caseId, intakeId))!.entries[0];
+    const sha = createHash("sha256").update(saved).digest("hex");
+    expect(entry.image?.sha256).toBe(sha);
+    expect(entry.listingUrl).toBe(listing(1));
+    expect(entry.notes).toContain(`picture file (640×480, SHA-256 ${sha.slice(0, 16)}…) that the operator saved and attached after opening the picture address shown on that page (${pageImage.url}), the same size as the page's picture; it was not downloaded by this application`);
+    const journal = (await readBrowserSession(ctx.paths, caseId, sessionId))!;
+    expect(journal.captures[0]).toMatchObject({ status: "added", photoSource: "imported", imported: { sha256: sha, width: 640, height: 480, mimeType: "image/png", matchesPageSize: true } });
+    expect(journal.actions.at(-1)?.detail).toContain("with a picture file attached by the operator");
+  });
+
+  it("shows the page's picture details and links only to Alibaba's picture hosts", async () => {
+    const pending = (over: Partial<PageImage>) => ({
+      captureId: "c01",
+      capturedAt: "2026-11-04T00:00:00.000Z",
+      status: "pending" as const,
+      listingUrl: listing(1),
+      marketplaceProductId: "900000000001",
+      pageTitle: "[TEST] Nesting table",
+      image: null,
+      imageProblem: "Something large covered part of the gallery picture, so no screenshot is offered.",
+      pageImage: { ...pageImage, ...over },
+      entryId: null,
+      photoKept: null,
+    });
+    const render = (over: Partial<PageImage>) =>
+      renderToStaticMarkup(<BrowserAssistant caseId={caseId} photoPath={null} view={{ available: true, unavailableReason: null, busyElsewhere: false, session: { sessionId: "bs-2026-11-04t00-00-00z-0000aaaa", intakeId: "int-x", added: 0, pending: pending(over) } }} />);
+    const html = render({});
+    expect(html).toContain("Gallery picture 1 of 4, identified in the product gallery · 640×480 px");
+    expect(html).toContain(pageImage.url!);
+    expect(html).toContain(`href="${pageImage.url}"`);
+    expect(html).toContain('rel="noopener noreferrer"');
+    expect(html).toContain("Open the original picture");
+    expect(html).toContain("No screenshot offered");
+    expect(html).toContain("Use a picture file I saved");
+    expect(html).not.toContain("Use the screenshot above");
+    const elsewhere = render({ url: "https://images.example.net/x.jpg" });
+    expect(elsewhere).toContain("https://images.example.net/x.jpg"); // shown as text for review
+    expect(elsewhere).not.toContain("Open the original picture");
+    expect(elsewhere).not.toContain('href="https://images.example.net');
   });
 
   it("explains who does what, and never offers a window it cannot open", async () => {

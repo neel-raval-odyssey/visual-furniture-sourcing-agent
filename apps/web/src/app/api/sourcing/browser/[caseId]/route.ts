@@ -1,8 +1,8 @@
-import { AssistProblem, captureProduct, closeBrowserSession, confirmCapture, discardCapture, listOpenProducts, readCapturePicture, startBrowserSession, type ConfirmFields } from "@/lib/sourcing/browser-assist/session";
+import { AssistProblem, captureProduct, closeBrowserSession, confirmCapture, discardCapture, listOpenProducts, readCapturePicture, startBrowserSession, type ConfirmFields, type PhotoChoice } from "@/lib/sourcing/browser-assist/session";
 import { currentLauncher } from "@/lib/sourcing/browser-assist/launcher";
 import { CASE_ID } from "@/lib/sourcing/ui/data";
 import { evidenceResponse } from "@/lib/sourcing/ui/evidence";
-import { IntakeProblem } from "@/lib/sourcing/ui/intake/intake";
+import { IntakeProblem, MAX_PRODUCT_IMAGE_BYTES } from "@/lib/sourcing/ui/intake/intake";
 import { denyUnlessLocal, localPaths } from "@/lib/sourcing/ui/local-access";
 
 export const runtime = "nodejs";
@@ -30,20 +30,39 @@ const str = (v: unknown) => (typeof v === "string" ? v : null);
  * searches Alibaba.com in the dedicated window; these actions only open and
  * close it, list its product tabs, capture one chosen tab for review, and add
  * a reviewed product to the product list.
+ *
+ * "confirm" with a picture file the person saved themselves is sent as
+ * multipart form data: action, sessionId, captureId, fields (JSON) and file.
  */
 export async function POST(request: Request, { params }: Params) {
   const denied = denyUnlessLocal(request, { mutation: true });
   if (denied) return denied;
   const { caseId } = await params;
   if (!CASE_ID.test(caseId)) return Response.json({ error: "invalid_case" }, { status: 400 });
-  if (!(request.headers.get("content-type") ?? "").startsWith("application/json")) return Response.json({ error: "invalid_request", message: "Expected JSON." }, { status: 415 });
+  const type = request.headers.get("content-type") ?? "";
   let body: Record<string, unknown>;
-  try {
-    body = (await request.json()) as Record<string, unknown>;
-    if (!body || typeof body !== "object") throw new Error();
-  } catch {
-    return Response.json({ error: "invalid_request", message: "Expected JSON." }, { status: 400 });
-  }
+  let file: File | null = null;
+  if (type.startsWith("multipart/form-data")) {
+    const declared = Number(request.headers.get("content-length") ?? "0");
+    if (declared > MAX_PRODUCT_IMAGE_BYTES + 64 * 1024) return Response.json({ error: "invalid_image", message: "The picture file is larger than 10 MB." }, { status: 413 });
+    try {
+      const form = await request.formData();
+      const f = form.get("file");
+      file = f instanceof File ? f : null;
+      body = { action: form.get("action"), sessionId: form.get("sessionId"), captureId: form.get("captureId"), photo: "imported", fields: JSON.parse(String(form.get("fields") ?? "{}")) };
+    } catch {
+      return Response.json({ error: "invalid_request", message: "Send the form as multipart form data." }, { status: 400 });
+    }
+    if (body.action !== "confirm" || !file) return Response.json({ error: "invalid_request", message: "Choose a picture file to attach." }, { status: 400 });
+    if (file.size > MAX_PRODUCT_IMAGE_BYTES) return Response.json({ error: "invalid_image", message: "The picture file is larger than 10 MB." }, { status: 413 });
+  } else if (type.startsWith("application/json")) {
+    try {
+      body = (await request.json()) as Record<string, unknown>;
+      if (!body || typeof body !== "object") throw new Error();
+    } catch {
+      return Response.json({ error: "invalid_request", message: "Expected JSON." }, { status: 400 });
+    }
+  } else return Response.json({ error: "invalid_request", message: "Expected JSON." }, { status: 415 });
   const paths = localPaths();
   const sessionId = str(body.sessionId) ?? "";
   try {
@@ -74,7 +93,12 @@ export async function POST(request: Request, { params }: Params) {
           queryUsed: str(f.queryUsed),
           notes: str(f.notes),
         };
-        const out = await confirmCapture(paths, caseId, sessionId, str(body.captureId) ?? "", fields, body.keepPhoto === true);
+        let photo: PhotoChoice;
+        if (file) photo = { kind: "imported", bytes: new Uint8Array(await file.arrayBuffer()), name: file.name || null };
+        else if (body.photo === "screenshot" || (body.photo === undefined && body.keepPhoto === true)) photo = { kind: "screenshot" };
+        else if (body.photo === "none" || body.photo === undefined) photo = { kind: "none" };
+        else return Response.json({ error: "invalid_request", message: "Choose which photo to keep." }, { status: 400 });
+        const out = await confirmCapture(paths, caseId, sessionId, str(body.captureId) ?? "", fields, photo);
         return Response.json({ ok: true, ...out });
       }
       case "discard":

@@ -64,19 +64,21 @@ async function analyzeWith(raw: unknown) {
 const TECHNICAL = /\b(fingerprint|tokens?|sha-?256|resp_|upl-|instructions? version|orchestrat\w*|SigLIP|Sol)\b/i;
 
 describe("upload page states", () => {
-  it("before analysis: the photo, a clear action, and a confirmation that explains the paid request", async () => {
+  it("before analysis: no approval control for the customer; the paid manual analysis and its explanation are developer tools", async () => {
     const status = await getAnalysisStatus(ctx.paths, upload.id, ENV);
     expect(status.state).toBe("ready");
     const html = render(status);
     const page = primary(html);
     expect(page).toContain("Photo saved successfully");
-    expect(page).toContain("AI can identify the furniture's shape, materials, colours and distinctive design details.");
     expect(page).toContain("oak chair.png");
-    expect(page).toContain("Analyze this photo");
+    expect(page).not.toMatch(/Analyze this photo|Confirm and analyze/);
     expect(html).toContain(`src="/api/sourcing/evidence/upload/${upload.id}"`);
-    // The dialog (closed until the user opens it).
+    // Inside "Developer tools": the confirmation dialog (closed until opened) still explains the paid request.
+    expect(text(html)).toContain("Developer tools");
     expect(html).toMatch(/<dialog[^>]*aria-labelledby="analyze-title"/);
-    for (const s of ["sent to OpenAI", "GPT-6 Luna", "gpt-6-luna", "paid API request", "isn't known in advance", "saved privately", "won't search Alibaba", "no product matches are created", "Cancel", "Confirm and analyze"]) expect(page).toContain(s);
+    const all = text(html);
+    expect(all).toContain("AI can identify the furniture's shape, materials, colours and distinctive design details.");
+    for (const s of ["Analyze this photo", "sent to OpenAI", "GPT-6 Luna", "gpt-6-luna", "paid API request", "isn't known in advance", "saved privately", "won't search Alibaba", "no product matches are created", "Cancel", "Confirm and analyze"]) expect(all).toContain(s);
     expect(page).not.toMatch(/has been analyzed|\$\d|maximum charge/i);
   });
 
@@ -102,8 +104,8 @@ describe("upload page states", () => {
     const html = render(status, fingerprint);
     const page = primary(html);
     expect(page).toContain("Your furniture has been analyzed");
-    expect(page).toContain("Finding similar products is the next step.");
     expect(page).toContain("Next: Find similar products");
+    expect(page).toContain("compares it with the products saved on this computer");
     expect(html).toContain(`href="/sourcing/find/${status.attempt.caseId}"`);
     expect(page).toMatch(/Chair · Dining chair/);
     expect(page).toMatch(/Backrest curve ?: deep continuous curve/);

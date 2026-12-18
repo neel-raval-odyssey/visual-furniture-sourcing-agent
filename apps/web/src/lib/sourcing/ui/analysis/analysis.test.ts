@@ -2,6 +2,7 @@ import OpenAI from "openai";
 import { readdir, readFile, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { whenJobsIdle } from "../../autonomous/jobs";
 import { GET as statusGET, POST as analysisPOST } from "../../../../app/api/sourcing/uploads/[uploadId]/analysis/route";
 import { POST as uploadsPOST } from "../../../../app/api/sourcing/uploads/route";
 import { runRecordSchema } from "../../evaluation/run-record";
@@ -34,6 +35,7 @@ beforeEach(async () => {
   vi.stubGlobal("fetch", fetchSpy); // no OpenAI, Apify, Alibaba or image request may happen
 });
 afterEach(async () => {
+  await whenJobsIdle(); // the automatic sourcing job an upload starts in the background
   expect(fetchSpy).not.toHaveBeenCalled();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();

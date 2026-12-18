@@ -6,14 +6,14 @@ import { Icon } from "../primitives";
 
 export const MODEL_DOCS_URL = "https://developers.openai.com/api/docs/models/gpt-6-luna";
 
-/** Shown while the one confirmed request is in progress (also rendered by the server after a refresh). */
+/** Shown while the one analysis request is in progress (also rendered by the server after a refresh). */
 export function AnalyzingNotice() {
   return (
     <div role="status" aria-live="polite" className="flex gap-3 rounded-2xl border border-info/25 bg-info-soft p-5">
       <span className="mt-1 h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-info border-t-transparent motion-reduce:animate-none" aria-hidden />
       <div>
         <p className="font-medium text-ink">Analyzing furniture details</p>
-        <p className="mt-1 text-sm text-ink-soft">Examining the visible shape, structure and distinctive design features. This usually takes under a minute. No product search is happening.</p>
+        <p className="mt-1 text-sm text-ink-soft">Examining the visible shape, structure and distinctive design features. This usually takes under a minute.</p>
       </div>
     </div>
   );

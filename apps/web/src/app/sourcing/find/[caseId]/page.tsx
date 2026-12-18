@@ -18,6 +18,7 @@ import { loadSavedFingerprint } from "@/lib/sourcing/understanding/saved/saved-f
 import { browserAssistView } from "@/lib/sourcing/browser-assist/session";
 import { currentLauncher } from "@/lib/sourcing/browser-assist/launcher";
 import { resolveReferenceImage } from "@/lib/sourcing/shortlisting/evidence";
+import { listAutonomousRuns } from "@/lib/sourcing/autonomous/run";
 
 export const metadata: Metadata = { title: "Find similar products" };
 
@@ -102,6 +103,7 @@ export default async function FindPage({ params }: { params: Promise<{ caseId: s
       }}
       catalogue={catalogue}
       browser={{ view: browserView, photoPath }}
+      autonomous={{ latest: (await listAutonomousRuns(paths, caseId)).at(-1) ?? null }}
       intake={intake}
       collection={collection ? { products: collection.products, withPhoto: collection.withPhoto, revisable: collection.revisable } : null}
       revisionChanges={intake.draft ? await describeRevision(paths, intake.draft) : null}

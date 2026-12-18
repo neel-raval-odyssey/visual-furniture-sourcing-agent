@@ -92,7 +92,7 @@ export function SimpleResultsView({ caseId, runId, result }: { caseId: string; r
               {leadsOnly
                 ? "These products have no usable photo, so they couldn't be compared. Add product photos on the product list page, then compare again."
                 : pending
-                ? "Put in order by a quick visual comparison on this computer. That order isn't a verified design match. A detailed comparison is a separate, paid step that needs its own approval."
+                ? "Put in order by a quick visual comparison on this computer. That order isn't a verified design match. A detailed comparison is a separate, paid step that runs automatically only within the limit configured on this computer."
                 : "These products were found but haven't been compared with the original, so they aren't ranked."}
             </p>
           </div>
@@ -198,7 +198,7 @@ export function runSteps(result: SourcingResult): Step[] {
     {
       label: c.verified + c.abstained === 0 ? "Detailed verification pending" : sol === "reused" ? "Detailed verification reused" : "Detailed verification partly reused",
       state: c.verified + c.abstained > 0 ? "done" : "pending",
-      note: c.verified + c.abstained > 0 ? `${c.verified + c.abstained} saved assessment${c.verified + c.abstained === 1 ? "" : "s"} reused; no new paid request` : "Needs a separate approval because it is a paid request.",
+      note: c.verified + c.abstained > 0 ? `${c.verified + c.abstained} saved assessment${c.verified + c.abstained === 1 ? "" : "s"} reused; no new paid request` : "Not done yet. Detailed checks are paid requests; they run automatically only within the limit configured on this computer.",
     },
     { label: "Results ready", state: s.assembly.state === "completed" ? "done" : "pending" },
   ];

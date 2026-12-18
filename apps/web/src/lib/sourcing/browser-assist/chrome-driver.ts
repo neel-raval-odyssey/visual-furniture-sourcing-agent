@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { CdpError, pipeConnection, type CdpConnection } from "./cdp";
+import { chooseMainPicture, describePageImage, describeScript, GATHER, MIN_HIT_FRACTION_AT_CAPTURE, NEXT_FRAMES, planCapture, prepareScript, RESTORE, VERIFY, type CaptureDetails, type NotIdentified, type PageFacts, type PageImage, type ScreenshotProblem } from "./picture-locator";
 
 /**
  * The dedicated, visible Chrome window used by the supervised browser
@@ -13,9 +14,12 @@ import { CdpError, pipeConnection, type CdpConnection } from "./cdp";
  * - open it on Alibaba.com's home page when the person asks;
  * - list the addresses and titles of its open tabs (browser metadata, no
  *   page content and no network request);
- * - on the person's explicit "Add this product" for one tab, find the largest
- *   picture currently shown on screen in that tab and take a screenshot of
- *   that area (rendered pixels; nothing is downloaded);
+ * - on the person's explicit "Add this product" for one tab, identify the
+ *   product gallery's shown picture (see picture-locator.ts), read that one
+ *   picture's own address and size, and, when its area is confirmed to show
+ *   nothing else, take a screenshot of it at up to its own resolution with
+ *   the gallery's small controls hidden for that moment (rendered pixels;
+ *   nothing is downloaded);
  * - close it.
  *
  * It never clicks, types, scrolls, navigates, uploads or reads cookies on
@@ -37,16 +41,24 @@ export interface BrowserPage {
 
 export interface CapturedPicture {
   bytes: Uint8Array;
-  /** The on-screen area that was captured, in CSS pixels. */
+  /** Actual output size in pixels (read from the PNG). */
   width: number;
   height: number;
+  details: CaptureDetails;
 }
+
+/** The outcome of "Add this product" for one tab. */
+export type CaptureOutcome =
+  /** The gallery's shown picture could not be identified reliably: nothing is offered. */
+  | { found: false; reason: NotIdentified }
+  /** The picture was identified; a screenshot is offered only when its area was confirmed to show nothing else. */
+  | { found: true; image: PageImage; picture: CapturedPicture | null; screenshotProblem: ScreenshotProblem | null };
 
 export interface BrowserDriver {
   readonly open: boolean;
   listPages(): Promise<BrowserPage[]>;
-  /** Screenshot of the largest picture visible in the tab's current view, or null when none is shown. */
-  captureMainPicture(targetId: string): Promise<CapturedPicture | null>;
+  /** The product gallery's shown picture in that tab: what the page says about it, and a verified screenshot when possible. */
+  captureMainPicture(targetId: string): Promise<CaptureOutcome>;
   close(): Promise<void>;
 }
 
@@ -80,24 +92,15 @@ export function profileDir(repoRoot: string, env: Record<string, string | undefi
   return { ok: true, dir };
 }
 
-/** Runs inside an isolated script world of the page: reads only picture positions, changes nothing. */
-const LARGEST_VISIBLE_PICTURE = `(() => {
-  const vw = innerWidth, vh = innerHeight;
-  let best = null;
-  for (const img of document.images) {
-    if (!img.complete || img.naturalWidth < 200 || img.naturalHeight < 200) continue;
-    const s = getComputedStyle(img);
-    if (s.visibility === "hidden" || s.display === "none" || Number(s.opacity) === 0) continue;
-    const r = img.getBoundingClientRect();
-    const x = Math.max(0, r.left), y = Math.max(0, r.top);
-    const w = Math.min(vw, r.right) - x, h = Math.min(vh, r.bottom) - y;
-    if (w < 150 || h < 150) continue;
-    if (!best || w * h > best.w * best.h) best = { x, y, w, h };
-  }
-  if (!best) return null;
-  const v = window.visualViewport;
-  return { x: best.x + (v ? v.pageLeft : scrollX), y: best.y + (v ? v.pageTop : scrollY), width: Math.floor(best.w), height: Math.floor(best.h) };
-})()`;
+/** Matches the product-photo limit of the product list (10 MB), with a margin. */
+const MAX_PICTURE_BYTES = 9_500_000;
+const round = (n: number) => Math.round(n * 100) / 100;
+
+function pngSize(bytes: Uint8Array) {
+  if (bytes.length < 24 || bytes[0] !== 0x89 || bytes[1] !== 0x50) throw new CdpError("The browser returned an unexpected screenshot");
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return { width: view.getUint32(16), height: view.getUint32(20) };
+}
 
 export class ChromeDriver implements BrowserDriver {
   constructor(
@@ -114,22 +117,102 @@ export class ChromeDriver implements BrowserDriver {
     return targetInfos.filter((t) => t.type === "page").map((t) => ({ targetId: t.targetId, url: t.url, title: t.title }));
   }
 
-  async captureMainPicture(targetId: string): Promise<CapturedPicture | null> {
-    // Show the chosen tab in the dedicated window: a hidden tab is not painted, so it cannot be captured.
+  async captureMainPicture(targetId: string): Promise<CaptureOutcome> {
+    // Show the chosen tab in the dedicated window: a hidden tab is not painted, so it cannot be measured or captured.
     await this.cdp.send("Target.activateTarget", { targetId });
     const { sessionId } = await this.cdp.send<{ sessionId: string }>("Target.attachToTarget", { targetId, flatten: true });
     try {
       const { frameTree } = await this.cdp.send<{ frameTree: { frame: { id: string } } }>("Page.getFrameTree", {}, sessionId);
       const { executionContextId } = await this.cdp.send<{ executionContextId: number }>("Page.createIsolatedWorld", { frameId: frameTree.frame.id, worldName: "vfsa-picture-locator", grantUniveralAccess: false }, sessionId);
-      const evaluated = await this.cdp.send<{ result: { value?: { x: number; y: number; width: number; height: number } | null } }>(
-        "Runtime.evaluate",
-        { expression: LARGEST_VISIBLE_PICTURE, contextId: executionContextId, returnByValue: true },
-        sessionId,
-      );
-      const area = evaluated.result.value;
-      if (!area) return null;
-      const shot = await this.cdp.send<{ data: string }>("Page.captureScreenshot", { format: "png", clip: { ...area, scale: 1 } }, sessionId, 20_000);
-      return { bytes: new Uint8Array(Buffer.from(shot.data, "base64")), width: area.width, height: area.height };
+      const evaluate = async <T>(expression: string, awaitPromise = false): Promise<T> => {
+        const r = await this.cdp.send<{ result: { value?: T }; exceptionDetails?: unknown }>("Runtime.evaluate", { expression, contextId: executionContextId, returnByValue: true, awaitPromise }, sessionId);
+        if (r.exceptionDetails) throw new CdpError("The page script could not run");
+        return r.result.value as T;
+      };
+      const screenshot = async (clip: { x: number; y: number; width: number; height: number; scale: number }) => {
+        const shot = await this.cdp.send<{ data: string }>("Page.captureScreenshot", { format: "png", clip }, sessionId, 20_000);
+        const bytes = new Uint8Array(Buffer.from(shot.data, "base64"));
+        return { bytes, ...pngSize(bytes) };
+      };
+
+      let image: PageImage | null = null;
+      let problem: ScreenshotProblem = "unverified";
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const facts = await evaluate<PageFacts>(GATHER);
+        if (!facts || !Array.isArray(facts.pictures)) throw new CdpError("The gallery could not be measured");
+        const choice = chooseMainPicture(facts);
+        if (!choice.ok) {
+          // Identified on a first attempt but not on the second: the gallery moved.
+          if (image) return { found: true, image, picture: null, screenshotProblem: "page_changing" };
+          return { found: false, reason: choice.reason };
+        }
+        const described = await evaluate<Record<string, unknown> | null>(describeScript(choice.picture.index));
+        if (!described) continue;
+        const current = describePageImage(described, choice.picture, choice.gallery);
+        if (image && image.url !== current.url) {
+          problem = "page_changing";
+          image = current;
+          continue;
+        }
+        image = current;
+        let plan = planCapture(choice.picture, facts.devicePixelRatio);
+        try {
+          const prepared = await evaluate<{ ok: boolean; hidden?: number; kept?: number; page?: { x: number; y: number } }>(prepareScript(choice.picture.index, plan.clip));
+          if (!prepared.ok || !prepared.page) {
+            problem = "page_changing";
+            continue;
+          }
+          if ((prepared.kept ?? 0) > 0) return { found: true, image, picture: null, screenshotProblem: "covered" };
+          await evaluate(NEXT_FRAMES, true);
+          const before = await evaluate<number>(VERIFY);
+          if (before < 0) {
+            problem = "page_changing";
+            continue;
+          }
+          if (before < MIN_HIT_FRACTION_AT_CAPTURE) return { found: true, image, picture: null, screenshotProblem: "covered" };
+          let shot = await screenshot({ x: prepared.page.x, y: prepared.page.y, width: plan.clip.width, height: plan.clip.height, scale: plan.clipScale });
+          if (shot.bytes.length > MAX_PICTURE_BYTES) {
+            // Very detailed photographs: a smaller, still un-enlarged capture.
+            plan = { ...plan, outputDensity: plan.outputDensity * 0.7, clipScale: plan.clipScale * 0.7 };
+            shot = await screenshot({ x: prepared.page.x, y: prepared.page.y, width: plan.clip.width, height: plan.clip.height, scale: plan.clipScale });
+          }
+          const after = await evaluate<number>(VERIFY);
+          if (after < 0) {
+            problem = "page_changing";
+            continue;
+          }
+          if (after < MIN_HIT_FRACTION_AT_CAPTURE) return { found: true, image, picture: null, screenshotProblem: "covered" };
+          const p = choice.picture;
+          return {
+            found: true,
+            image,
+            screenshotProblem: null,
+            picture: {
+              bytes: shot.bytes,
+              width: shot.width,
+              height: shot.height,
+              details: {
+                method: "gallery_element",
+                selection: "active_slide",
+                cssWidth: plan.clip.width,
+                cssHeight: plan.clip.height,
+                devicePixelRatio: facts.devicePixelRatio,
+                outputDensity: round(shot.width / plan.clip.width),
+                naturalWidth: p.naturalWidth,
+                naturalHeight: p.naturalHeight,
+                overlaysHidden: prepared.hidden ?? 0,
+                overlaysKept: 0,
+                partlyOffScreen: plan.partlyOffScreen,
+                lowSourceResolution: plan.lowSourceResolution,
+              },
+            },
+          };
+        } finally {
+          // Always put the page back, including after a failed screenshot.
+          await evaluate(RESTORE).catch(() => undefined);
+        }
+      }
+      return image ? { found: true, image, picture: null, screenshotProblem: problem } : { found: false, reason: "no_active_image" };
     } finally {
       await this.cdp.send("Target.detachFromTarget", { sessionId }).catch(() => undefined);
     }
